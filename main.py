@@ -1,39 +1,70 @@
+import pandas as pd
 import uvicorn
-from fastapi import FastAPI
-from database import init_alerts_table, fetch_logs, save_anomalies, fetch_anomalies
+from fastapi import FastAPI, HTTPException
+
+from database import (
+    init_tables,
+    has_new_logs,
+    fetch_logs,
+    mark_logs_processed,
+    save_anomalies,
+    get_alerts,
+)
 from detector import run_all_detections
 
-HOST = "localhost"
-PORT = 8000
-
 app = FastAPI(title="OS Log Anomaly Detection Engine")
-init_alerts_table()
+init_tables()
 
 
 @app.get("/")
 def health_check():
-    return {"status": "running", "url": f"http://{HOST}:{PORT}"}
+    return {"status": "running", "database": "Neon PostgreSQL"}
 
 
 @app.post("/analyze")
-def analyze_logs(limit: int = 1000):
-    df = fetch_logs(limit=limit)
-    if df.empty:
-        return {"message": "No logs found", "anomalies_detected": 0, "alerts": []}
+def analyze_logs():
+    try:
+        if not has_new_logs():
+            return {
+                "status": "skipped",
+                "message": "No new logs to analyze",
+                "new_anomalies_saved": 0,
+                "anomalies": [],
+            }
 
-    alerts = run_all_detections(df)
-    save_anomalies(alerts)
-    return {
-        "logs_analyzed": len(df),
-        "anomalies_detected": len(alerts),
-        "alerts": alerts,
-    }
+        logs = fetch_logs(limit=500)
+        if not logs:
+            return {
+                "status": "skipped",
+                "message": "Logs table is empty",
+                "new_anomalies_saved": 0,
+                "anomalies": [],
+            }
+
+        df = pd.DataFrame(logs)
+        anomalies = run_all_detections(df)
+        saved_count = save_anomalies(anomalies)
+        mark_logs_processed()
+
+        return {
+            "status": "success",
+            "logs_analyzed": len(logs),
+            "anomalies_detected": len(anomalies),
+            "new_anomalies_saved": saved_count,
+            "anomalies": anomalies,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/alerts")
-def get_alerts(limit: int = 50):
-    return {"alerts": fetch_anomalies(limit=limit)}
+def fetch_alerts(limit: int = 100):
+    try:
+        alerts = get_alerts(limit=limit)
+        return {"count": len(alerts), "alerts": alerts}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host=HOST, port=PORT, reload=True)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
